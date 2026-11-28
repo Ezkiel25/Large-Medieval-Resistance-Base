@@ -1,13 +1,21 @@
 """Export and validate a Bedrock Edition .mcstructure file."""
 import argparse
 import json
+import random
 from pathlib import Path
 
 import nbtlib
 from nbtlib import tag
 
 import config
-from builders import build_all
+from builders import (
+    corner_towers,
+    curtain_and_moat,
+    foundation_and_field,
+    gatehouse,
+    undercroft,
+)
+from stage3 import build_stage3
 from world import World, reserve_great_spaces
 
 
@@ -152,7 +160,15 @@ def validate_world(world: World):
 def load_world():
     world = World()
     reserve_great_spaces(world)
-    build_all(world)
+    random.seed(config.SEED)
+    # Keep the existing foundation/fortification/catacomb/tower stages, but
+    # replace the original cramped range and cathedral passes with Stage III.
+    foundation_and_field(world)
+    curtain_and_moat(world)
+    gatehouse(world)
+    undercroft(world)
+    corner_towers(world)
+    build_stage3(world)
     return world
 
 
