@@ -1,4 +1,4 @@
-"""Build and export a deterministic Bedrock .mcstructure file."""
+"""Export and validate a Bedrock Edition .mcstructure file."""
 import argparse
 import json
 from pathlib import Path
@@ -11,82 +11,141 @@ from builders import build_all
 from world import World, reserve_great_spaces
 
 
-def make_nbt(world, x_offset=0, y_offset=0, z_offset=0, size=None):
-    """Create a Bedrock little-endian structure NBT compound from sparse blocks."""
+def make_nbt(world: World, size=None):
+    """
+    Create the Bedrock .mcstructure compound expected by modern Bedrock versions.
+
+    Bedrock stores block_indices as two IntArrays, one for the primary/second layers.
+    The primary array contains palette indices in X fastest, Z next, Y slowest order:
+    index = x + z * size_x + y * size_x * size_z.
+    """
     sx, sy, sz = size or (config.SIZE_X, config.SIZE_Y, config.SIZE_Z)
-    names = ["minecraft:air"]
-    lookup = {names[0]: 0}
-    blocks = ["minecraft:air"] * (sx * sy * sz)
+    palette_names = ["minecraft:air"]
+    palette_lookup = {"minecraft:air": 0}
+
+    primary = [0] * (sx * sy * sz)
+    secondary = [-1] * (sx * sy * sz)
+
     for (x, y, z), block in world.blocks.items():
-        lx, ly, lz = x-x_offset, y-y_offset, z-z_offset
-        if 0 <= lx < sx and 0 <= ly < sy and 0 <= lz < sz:
-            if block not in lookup:
-                lookup[block] = len(names)
-                names.append(block)
-            blocks[lx + lz*sx + ly*sx*sz] = block
+        if not (0 <= x < sx and 0 <= y < sy and 0 <= z < sz):
+            continue
+        if block not in palette_lookup:
+            palette_lookup[block] = len(palette_names)
+            palette_names.append(block)
+        primary[x + z * sx + y * sx * sz] = palette_lookup[block]
+
     palette = tag.List[tag.Compound]()
-    for block in names:
+    for block_name in palette_names:
         palette.append(tag.Compound({
-            "name": tag.String(block),
+            "name": tag.String(block_name),
             "states": tag.Compound(),
             "version": tag.Int(config.BLOCK_VERSION),
         }))
+
     structure = tag.Compound({
-        "block_indices": tag.List[tag.List[tag.IntArray]]([
-            tag.List[tag.IntArray]([tag.IntArray([lookup[b] for b in blocks])]),
-            tag.List[tag.IntArray]([tag.IntArray([-1] * (sx*sy*sz))]),
-        ]),
-        "entities": tag.List[tag.Compound](),
-        "palette": tag.Compound({
-            "default": tag.Compound({
-                "block_palette": palette,
-                "block_position_data": tag.Compound(),
-            })
-        }),
-    })
-    return tag.Compound({
         "format_version": tag.Int(1),
         "size": tag.List[tag.Int]([tag.Int(sx), tag.Int(sy), tag.Int(sz)]),
-        "structure_world_origin": tag.IntArray([0, 0, 0]),
-        "structure": structure,
+        "structure_world_origin": tag.List[tag.Int]([tag.Int(0), tag.Int(0), tag.Int(0)]),
+        "structure": tag.Compound({
+            "block_indices": tag.List[tag.List[tag.IntArray]]([
+                tag.List[tag.IntArray]([tag.IntArray(primary)]),
+                tag.List[tag.IntArray]([tag.IntArray(secondary)]),
+            ]),
+            "entities": tag.List[tag.Compound](),
+            "palette": tag.Compound({
+                "default": tag.Compound({
+                    "block_palette": palette,
+                    "block_position_data": tag.Compound(),
+                })
+            }),
+        }),
     })
+    return structure
 
 
-def export_structure(world, path, x_offset=0, y_offset=0, z_offset=0, size=None):
-    root = make_nbt(world, x_offset, y_offset, z_offset, size)
-    nbtlib.File(root, gzipped=False, byteorder="little").save(path, gzipped=False)
+def export_structure(world: World, path: str, size=None):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    root = make_nbt(world, size)
+    nbtlib.File(root, gzipped=False, byteorder="little").save(path)
 
 
-def validate_world(world):
+def _floor_clear(world: World, x1: int, x2: int, z1: int, z2: int,
+                 y1: int, y2: int) -> list:
     issues = []
+    for x in range(x1, x2 + 1):
+        for z in range(z1, z2 + 1):
+            for y in range(y1, y2 + 1):
+                block = world.blocks.get((x, y, z))
+                if block is not None:
+                    issues.append((x, y, z, block))
+                    return issues
+    return issues
+
+
+def validate_world(world: World):
+    issues = []
+
     if config.SIZE_Y != 160:
         issues.append("SIZE_Y must remain 160")
-    # Minimum uninterrupted field dimensions and center lane.
-    fx, fz = config.FIELD_BOX["x"], config.FIELD_BOX["z"]
-    if fx[1]-fx[0]+1 < config.FIELD_MIN_CLEAR[0] or fz[1]-fz[0]+1 < config.FIELD_MIN_CLEAR[1]:
-        issues.append("Field does not meet minimum clear dimensions")
-    for x in range(24, 48):
-        for z in range(30, 48):
-            for y in range(config.GROUND_Y+2, config.GROUND_Y+config.FIELD_MIN_OVERHEAD_Y-config.GROUND_Y):
-                if world.blocks.get((x, y, z), "minecraft:air") not in ("minecraft:air",):
-                    issues.append("Field center lane has an overhead obstruction")
-                    return issues
+
+    fx0, fx1 = config.FIELD_BOX["x"]
+    fz0, fz1 = config.FIELD_BOX["z"]
+    if fx1 - fx0 + 1 < config.FIELD_MIN_CLEAR[0]:
+        issues.append("Field x clearance is below 30 blocks")
+    if fz1 - fz0 + 1 < config.FIELD_MIN_CLEAR[1]:
+        issues.append("Field z clearance is below 22 blocks")
+
+    # Exact center lane: 24x18 (x 24-47, z 31-48 is 24x18) is enforced.
+    center_x = 24
+    center_z = config.FIELD_BOX["z"][0] + 3
+    center_width = config.FIELD_CENTER_LANE[0]
+    center_depth = config.FIELD_CENTER_LANE[1]
+    if center_x + center_width > config.SIZE_X:
+        issues.append("FIELD_CENTER_LANE exceeds the x footprint")
+    if center_z + center_depth - 1 > fz1:
+        issues.append("FIELD_CENTER_LANE exceeds the field z footprint")
+
+    overhead_issues = _floor_clear(
+        world,
+        center_x,
+        center_x + center_width - 1,
+        center_z,
+        center_z + center_depth - 1,
+        config.GROUND_Y + 2,
+        config.FIELD_MIN_OVERHEAD_Y - 1,
+    )
+    if overhead_issues:
+        x, y, z, block = overhead_issues[0]
+        issues.append(f"Field center lane is obstructed at ({x}, {y}, {z}) by {block}")
+
     forbidden = []
     for pos, block in world.blocks.items():
-        if not world.check_reserved(*pos, category="structure") and block != "minecraft:air":
-            # Explicitly allowed feature categories are enforced at write time; this catches accidental default writes.
-            forbidden.append(pos)
+        x, y, z = pos
+        if not world.check_reserved(x, y, z, "structure"):
+            forbidden.append((pos, block))
             break
     if forbidden:
-        issues.append(f"Reserved volume contains a default-category write at {forbidden[0]}")
-    if world.stats.get("field_clutter_ratio", 0) > 0.12:
+        pos, block = forbidden[0]
+        issues.append(f"Reserved volume received a structure-category write at {pos}: {block}")
+
+    clutter_ratio = world.stats.get("field_clutter_ratio", 0.0)
+    if clutter_ratio > 0.12:
         issues.append("Field clutter exceeds 12% of the clear footprint")
-    required = {"arena_seats": 240, "nave_pew_seats": 120, "heart_vault_slots": 64,
-                "revival_pedestals": 8, "prison_cells": 12, "totem_niches": 40,
-                "infirmary_beds": 16}
+
+    required = {
+        "arena_seats": 240,
+        "nave_pew_seats": 120,
+        "heart_vault_slots": 64,
+        "revival_pedestals": 8,
+        "prison_cells": 12,
+        "totem_niches": 40,
+        "infirmary_beds": 16,
+    }
     for key, minimum in required.items():
-        if world.counts.get(key, 0) < minimum:
-            issues.append(f"{key} below requirement ({world.counts.get(key, 0)}/{minimum})")
+        actual = world.counts.get(key, 0)
+        if actual < minimum:
+            issues.append(f"{key} below requirement ({actual}/{minimum})")
+
     return issues
 
 
@@ -97,7 +156,7 @@ def load_world():
     return world
 
 
-def commands():
+def load_command():
     return f"/structure load {config.NAMESPACE}:{config.STRUCT_NAME} ~ ~-{config.UNDERGROUND} ~"
 
 
@@ -106,14 +165,22 @@ def main():
     parser.add_argument("--output", default=f"{config.STRUCT_NAME}.mcstructure")
     parser.add_argument("--skip-validation", action="store_true")
     args = parser.parse_args()
+
     world = load_world()
     issues = validate_world(world)
     if issues and not args.skip_validation:
         raise SystemExit("Validation failed:\n- " + "\n- ".join(issues))
+
     export_structure(world, args.output)
-    report = {"output": args.output, "size": [config.SIZE_X, config.SIZE_Y, config.SIZE_Z],
-              "blocks_written": len(world.blocks), "counts": world.counts,
-              "stats": world.stats, "load_command": commands(), "validation_issues": issues}
+    report = {
+        "output": args.output,
+        "size": [config.SIZE_X, config.SIZE_Y, config.SIZE_Z],
+        "blocks_written": len(world.blocks),
+        "counts": world.counts,
+        "stats": world.stats,
+        "load_command": load_command(),
+        "validation_issues": issues,
+    }
     Path("build_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2))
 

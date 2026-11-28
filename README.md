@@ -1,30 +1,52 @@
 # Resistance Citadel v3 — Lifesteal Edition
 
-A deterministic, Python-first generator for a Bedrock Edition `.mcstructure` build. The initial implementation is organized into configuration, protected-space handling, construction passes, export, and validation modules.
+A deterministic, Python-first Bedrock `.mcstructure` generator.
+
+## Requirements
+
+```bash
+python -m pip install -r requirements.txt
+```
 
 ## Build
 
 ```bash
-python -m pip install -r requirements.txt
 python build.py
+python validate.py
 ```
 
-This writes `resistance_base.mcstructure` and `build_report.json`. Load it with the origin at the player's feet:
+This produces:
+
+- `resistance_base.mcstructure`
+- `build_report.json`
+
+Load the structure with:
 
 ```mcfunction
 /structure load medieval:resistance_base ~ ~-32 ~
 ```
 
-Run `python validate.py` for the geometry/capacity checks without exporting. `python build.py --skip-validation` is available for inspecting an intermediate build; validation failures are otherwise fatal.
+## Output format notes
 
-## Project layout
+The exporter writes sparse blocks into the standard Bedrock structure compound with:
 
-- `config.py` — locked dimensions, palette, reservations and tweakable settings.
-- `logo.py` — final sword-through-ring and heart patterns.
-- `world.py` — sparse block world and `reserve()` / `check_reserved()` write guard.
-- `builders.py` — seeded construction passes and capacity counters.
-- `build.py` — structure NBT export and validation.
+- Little-endian NBT
+- `block_indices` primary and secondary IntArray layers
+- `block_palette` palette entries and block versions
+- X-fastest, Z-next, Y-slowest block indexing
+- A 64 × 160 × 64 world size
 
-## Scope and next steps
+The structure origin remains `(0, 0, 0)`. `GROUND_Y = 32` means the field floor is shifted to the player's feet by loading at `~-32`.
 
-This is the first procedural pass, not a finished hand-authored showcase. It establishes protected voids, the field floor and emblem, major fortress silhouettes, crypt/cathedral features, and a validatable/exportable build workflow. Room-level furnishing, exact walkability/light-level simulation, richer structural detailing, and in-game Bedrock load testing should be iterated against the generated file. No scripts or gameplay mechanics are included.
+## Validation
+
+`python validate.py` checks:
+
+- The locked `SIZE_Y = 160`
+- Field minimum clear dimensions
+- The 24 × 18 center lane below `FIELD_MIN_OVERHEAD_Y`
+- Reserved-volume writes
+- Field clutter ratio
+- Required feature/capacity counters
+
+Use `python build.py --skip-validation` only to inspect an intermediate build. Normal builds stop before export when validation fails.
